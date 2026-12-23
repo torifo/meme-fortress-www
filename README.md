@@ -11,8 +11,8 @@
 ネットミームを「要塞」テーマで派手に演出するエンタメ寄りミーム図書館アプリ。
 昭和〜令和のミーム 301 件 + 約 1,200 件の投票履歴をベースに、スワイプ・スナッチ・コレクション・ランキングを提供する。
 
-- 本番: https://meme-fortress-www.riumu.net
-- API : https://api.meme-fortress.riumu.net/api/health
+- デモ: https://torifo.github.io/meme-fortress-www/ （ミームを選り分ける画面）
+- 本番と API: いまは止めている
 
 ## 構成
 
