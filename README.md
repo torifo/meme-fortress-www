@@ -106,7 +106,11 @@ VPS では `sudo systemctl restart meme-fortress` で `docker compose pull && up
 
 ## ライセンス
 
-未定（私的開発リポジトリ）。
+© 2026 torifo. All rights reserved.
+
+無断での利用・改変・再配布はできません。
+
+紹介しているミームの権利は、それぞれの権利者にあります。
 
 ---
 
