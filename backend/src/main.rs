@@ -1,16 +1,27 @@
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Query, State},
-    http::Method,
-    response::IntoResponse,
+    extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
+    http::{Method, StatusCode, header::RETRY_AFTER},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
@@ -20,9 +31,33 @@ use uuid::Uuid;
 
 const DEFAULT_VOTES_CSV_URL: &str = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRFCg0pB6rskTpyNYwgswvxJbRgcTkCYtsIIQCodZxvINGuCGkRW_MkOf5eOSx2yktiLtnGZboi5R4-/pub?output=csv";
 
+// 投票のシートには誰でも行を足せるので、読む量と待つ時間に上限を置く
+const SHEET_MAX_BYTES: usize = 10 * 1024 * 1024;
+const SHEET_TIMEOUT: Duration = Duration::from_secs(15);
+/// 取り込んだばかりのときは、シートへ取りに行かない
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// 接続元ごとの、1 分あたりの呼び出しの上限。ふつうに遊ぶと 1 分に 20 回ほど
+const CALLS_PER_MINUTE: u32 = 120;
+
 #[derive(Clone)]
 struct AppState {
     db: SqlitePool,
+    sheet_url: Arc<str>,
+    /// 前に取り込めた時刻。取り込みは 1 つずつにする
+    last_sync: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// 数え始めた時刻と、接続元ごとの呼び出しの数
+    calls: Arc<Mutex<(Instant, HashMap<String, u32>)>>,
+}
+
+impl AppState {
+    fn new(db: SqlitePool, sheet_url: String) -> Self {
+        Self {
+            db,
+            sheet_url: sheet_url.into(),
+            last_sync: Arc::default(),
+            calls: Arc::new(Mutex::new((Instant::now(), HashMap::new()))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +119,6 @@ struct MemeQuery {
 #[derive(Debug, Deserialize)]
 struct SnatchRequest {
     meme_id: String,
-    source_area: String,
     timing_score: f64,
 }
 
@@ -145,7 +179,6 @@ struct HealthResponse {
 
 #[derive(Debug, Serialize)]
 struct VoteSyncResponse {
-    source_url: String,
     fetched_rows: usize,
     inserted_rows: u64,
     total_rows: i64,
@@ -161,36 +194,15 @@ async fn main() -> Result<()> {
     migrate(&db).await?;
     seed_memes(&db).await?;
 
+    let sheet_url =
+        env::var("SHEET_VOTES_CSV_URL").unwrap_or_else(|_| DEFAULT_VOTES_CSV_URL.to_string());
+
     // 起動時に Google Sheets の vote_logs を非同期で同期（失敗しても続行）
-    if let Err(err) = sync_votes_from_sheet(&db).await {
+    if let Err(err) = sync_votes_from_sheet(&db, &sheet_url).await {
         tracing::warn!("startup vote sync failed (non-fatal): {err}");
     }
 
-    let state = AppState { db };
-    let api = Router::new()
-        .route("/health", get(health))
-        .route("/memes", get(list_memes))
-        .route("/collection", get(list_collection))
-        .route("/ranking", get(list_ranking))
-        .route("/snatches", post(create_snatch))
-        .route("/reveals", post(create_reveal))
-        .route("/votes/sync", post(sync_votes));
-
-    let frontend_dir = workspace_path("frontend/dist");
-    let spa_service =
-        ServeDir::new(&frontend_dir).fallback(ServeFile::new(frontend_dir.join("index.html")));
-
-    let app = Router::new()
-        .nest("/api", api)
-        .fallback_service(spa_service)
-        .layer(
-            CorsLayer::new()
-                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-                .allow_origin(Any)
-                .allow_headers(Any),
-        )
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
+    let app = app(AppState::new(db, sheet_url));
 
     let port = env::var("PORT")
         .ok()
@@ -211,28 +223,95 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     tracing::info!("meme fortress backend listening on http://{addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
+}
+
+fn app(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/memes", get(list_memes))
+        .route("/collection", get(list_collection))
+        .route("/ranking", get(list_ranking))
+        .route("/snatches", post(create_snatch))
+        .route("/reveals", post(create_reveal))
+        .route("/votes/sync", post(sync_votes))
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(middleware::from_fn_with_state(state.clone(), limit_calls));
+
+    let frontend_dir = workspace_path("frontend/dist");
+    let spa_service =
+        ServeDir::new(&frontend_dir).fallback(ServeFile::new(frontend_dir.join("index.html")));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(spa_service)
+        .layer(
+            CorsLayer::new()
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_origin(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn limit_calls(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // X-Real-IP は前に立つ nginx-proxy が本当の接続元で上書きする。X-Forwarded-For の先頭は相手が偽れるので見ない
+    let from = request
+        .headers()
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .map_or_else(|| peer.ip().to_string(), str::to_owned);
+    let count = {
+        let mut calls = state.calls.lock().unwrap();
+        if calls.0.elapsed() >= Duration::from_secs(60) {
+            *calls = (Instant::now(), HashMap::new());
+        }
+        let count = calls.1.entry(from).or_default();
+        *count += 1;
+        *count
+    };
+    if count > CALLS_PER_MINUTE {
+        let error = AppError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "too many requests".to_string(),
+        };
+        return ([(RETRY_AFTER, "60")], error).into_response();
+    }
+    next.run(request).await
+}
+
 async fn open_database() -> Result<SqlitePool> {
     let data_dir = workspace_path("data");
     tokio::fs::create_dir_all(&data_dir).await?;
     let db_path = data_dir.join("meme-fortress.sqlite");
-    let database_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        // 記録は誰でも足せる。ディスクを使い切る前に、256MB（4KB × 65536）で書き込みだけを止める
+        .pragma("max_page_count", "65536");
 
     SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(&database_url)
+        .connect_with(options)
         .await
-        .with_context(|| format!("failed to connect to {database_url}"))
+        .with_context(|| format!("failed to open {}", db_path.display()))
 }
 
 async fn migrate(db: &SqlitePool) -> Result<()> {
@@ -511,6 +590,7 @@ async fn create_snatch(
     Json(payload): Json<SnatchRequest>,
 ) -> Result<Json<SnatchResponse>, AppError> {
     let meme = find_meme(&state.db, &payload.meme_id).await?;
+    let source_area = meme.platform.first().map_or("架空SNS", String::as_str);
     let snatch_id = Uuid::new_v4().to_string();
     let postcard_code = format!("MF-{}", &snatch_id[..8].to_uppercase());
     let now = Utc::now().to_rfc3339();
@@ -523,7 +603,7 @@ async fn create_snatch(
     )
     .bind(&snatch_id)
     .bind(&payload.meme_id)
-    .bind(payload.source_area)
+    .bind(source_area)
     .bind(payload.timing_score.clamp(0.0, 1.0))
     .bind(&postcard_code)
     .bind(now)
@@ -581,29 +661,53 @@ async fn create_reveal(
 }
 
 async fn sync_votes(State(state): State<AppState>) -> Result<Json<VoteSyncResponse>, AppError> {
-    let result = sync_votes_from_sheet(&state.db)
+    let mut last_sync = state.last_sync.lock().await;
+    if last_sync.is_some_and(|at| at.elapsed() < SYNC_INTERVAL) {
+        return Ok(Json(VoteSyncResponse {
+            fetched_rows: 0,
+            inserted_rows: 0,
+            total_rows: count_votes(&state.db).await?,
+        }));
+    }
+    let result = sync_votes_from_sheet(&state.db, &state.sheet_url)
         .await
         .map_err(|error| AppError {
-            status: axum::http::StatusCode::BAD_GATEWAY,
-            message: error.to_string(),
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("{error:#}"),
         })?;
+    *last_sync = Some(Instant::now());
     Ok(Json(result))
 }
 
-async fn sync_votes_from_sheet(db: &SqlitePool) -> Result<VoteSyncResponse> {
-    let source_url =
-        env::var("SHEET_VOTES_CSV_URL").unwrap_or_else(|_| DEFAULT_VOTES_CSV_URL.to_string());
-    let body = reqwest::get(&source_url)
+async fn count_votes(db: &SqlitePool) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM vote_logs")
+        .fetch_one(db)
+        .await
+}
+
+async fn sync_votes_from_sheet(db: &SqlitePool, source_url: &str) -> Result<VoteSyncResponse> {
+    let mut response = reqwest::Client::builder()
+        .timeout(SHEET_TIMEOUT)
+        .build()?
+        .get(source_url)
+        .send()
         .await?
-        .error_for_status()?
-        .text()
-        .await?;
+        .error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= SHEET_MAX_BYTES,
+            "vote sheet is larger than {SHEET_MAX_BYTES} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
     let imported_at = Utc::now().to_rfc3339();
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
-        .from_reader(body.as_bytes());
+        .from_reader(body.as_slice());
     let mut fetched_rows = 0usize;
     let mut inserted_rows = 0u64;
+    let mut tx = db.begin().await?;
 
     for record in reader.records() {
         let record = record?;
@@ -634,22 +738,18 @@ async fn sync_votes_from_sheet(db: &SqlitePool) -> Result<VoteSyncResponse> {
         .bind(action)
         .bind(meme_name)
         .bind(era)
-        .bind(&source_url)
+        .bind(source_url)
         .bind(&imported_at)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
         inserted_rows += result.rows_affected();
     }
-
-    let total_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vote_logs")
-        .fetch_one(db)
-        .await?;
+    tx.commit().await?;
 
     Ok(VoteSyncResponse {
-        source_url,
         fetched_rows,
         inserted_rows,
-        total_rows,
+        total_rows: count_votes(db).await?,
     })
 }
 
@@ -714,14 +814,14 @@ fn workspace_path(path: &str) -> PathBuf {
 
 #[derive(Debug)]
 struct AppError {
-    status: axum::http::StatusCode,
+    status: StatusCode,
     message: String,
 }
 
 impl AppError {
     fn not_found(message: impl Into<String>) -> Self {
         Self {
-            status: axum::http::StatusCode::NOT_FOUND,
+            status: StatusCode::NOT_FOUND,
             message: message.into(),
         }
     }
@@ -733,15 +833,153 @@ where
 {
     fn from(error: E) -> Self {
         Self {
-            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            status: StatusCode::INTERNAL_SERVER_ERROR,
             message: error.to_string(),
         }
     }
 }
 
 impl IntoResponse for AppError {
-    fn into_response(self) -> axum::response::Response {
-        let body = Json(serde_json::json!({ "error": self.message }));
+    fn into_response(self) -> Response {
+        let message = if self.status.is_server_error() {
+            // DB や取りに行った先の文には中の事情が入るので、返さずログに残す
+            tracing::error!("{}", self.message);
+            "internal error".to_string()
+        } else {
+            self.message
+        };
+        let body = Json(serde_json::json!({ "error": message }));
         (self.status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    async fn serve(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// 本物と同じ道をメモリ上の DB で立てる。返すのは API の頭と DB
+    async fn start(sheet_url: &str) -> (String, SqlitePool) {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&db).await.unwrap();
+        seed_memes(&db).await.unwrap();
+        let base = serve(app(AppState::new(db.clone(), sheet_url.to_string()))).await;
+        (format!("{base}/api"), db)
+    }
+
+    async fn post(url: String, from: &str, body: String) -> (StatusCode, String) {
+        let response = reqwest::Client::new()
+            .post(url)
+            .header("content-type", "application/json")
+            .header("x-real-ip", from)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.text().await.unwrap())
+    }
+
+    fn snatch(source_area: &str) -> String {
+        serde_json::json!({ "meme_id": "miyoco", "source_area": source_area, "timing_score": 0.9 })
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn snatch_does_not_store_text_from_the_caller() {
+        let (api, db) = start("").await;
+        let (status, _) = post(
+            format!("{api}/snatches"),
+            "192.0.2.1",
+            snatch("なんでも書ける"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let saved: String = sqlx::query_scalar("SELECT source_area FROM snatches")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(saved, find_meme(&db, "miyoco").await.unwrap().platform[0]);
+
+        let (status, _) = post(
+            format!("{api}/snatches"),
+            "192.0.2.1",
+            snatch(&"A".repeat(2000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn calls_are_counted_per_address() {
+        let (api, _) = start("").await;
+        let health = |from: &'static str| {
+            let request = reqwest::Client::new()
+                .get(format!("{api}/health"))
+                .header("x-real-ip", from);
+            async move { request.send().await.unwrap().status() }
+        };
+        for _ in 0..120 {
+            assert_eq!(health("192.0.2.1").await, StatusCode::OK);
+        }
+        assert_eq!(health("192.0.2.1").await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(health("192.0.2.2").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sheet_is_fetched_once_for_many_syncs() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let sheet = serve(Router::new().fallback(get(|| async {
+            HITS.fetch_add(1, Ordering::SeqCst);
+            "2026/05/01 10:00:00,miyoco,collect,name,era\n"
+        })))
+        .await;
+        let (api, _) = start(&sheet).await;
+        let calls = (0..20).map(|_| {
+            tokio::spawn(post(
+                format!("{api}/votes/sync"),
+                "192.0.2.1",
+                String::new(),
+            ))
+        });
+        for call in calls.collect::<Vec<_>>() {
+            let (status, body) = call.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(r#""total_rows":1"#), "{body}");
+        }
+        assert_eq!(HITS.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_sheet_is_refused_without_telling_where_it_is() {
+        let sheet =
+            serve(Router::new().fallback(get(|| async { "x".repeat(SHEET_MAX_BYTES + 1) }))).await;
+        let (api, _) = start(&format!("{sheet}/secret-path")).await;
+        let (status, body) = post(format!("{api}/votes/sync"), "192.0.2.1", String::new()).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            !body.contains("secret-path") && !body.contains("sheet"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_sheet_does_not_leak_its_address() {
+        let (api, _) = start("http://127.0.0.1:1/secret-path").await;
+        let (status, body) = post(format!("{api}/votes/sync"), "192.0.2.1", String::new()).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!body.contains("secret-path"), "{body}");
     }
 }

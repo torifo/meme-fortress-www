@@ -62,7 +62,9 @@ meme-fortress/
 | GET | `/api/ranking` | ミームごとの collect/skip/total 集計、collect 数 + total 順、最大200件 |
 | POST | `/api/snatches` | スナッチ捕獲ログ作成（postcard_code 発行） |
 | POST | `/api/reveals` | スクラッチ完了ログ作成 |
-| POST | `/api/votes/sync` | Google Sheets CSV → `vote_logs` 同期（起動時にも自動実行） |
+| POST | `/api/votes/sync` | Google Sheets CSV → `vote_logs` 同期（起動時にも自動実行。取りに行くのは 1 分に 1 回まで） |
+
+ログインは無い。代わりに、接続元ごとに 1 分 120 回まで、本文は 1KB まで、SQLite は 256MB までに抑えている。
 
 ## 開発
 
@@ -70,6 +72,7 @@ meme-fortress/
 # backend
 cargo run -p meme-fortress-backend
 # → http://localhost:8787
+cargo test -p meme-fortress-backend
 
 # frontend（別シェル）
 cd frontend && npm install && npm run dev

@@ -34,7 +34,10 @@ git pull
 
 ## 2. systemd で起動
 
+証明書の連絡先は `deploy/.env` から読む（無いと連絡先なしで取る）。
+
 ```bash
+echo 'LETSENCRYPT_EMAIL=you@example.com' > /home/ubuntu/Web/meme-fortress/deploy/.env   # 初回のみ
 sudo cp /home/ubuntu/Web/meme-fortress/deploy/meme-fortress.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now meme-fortress

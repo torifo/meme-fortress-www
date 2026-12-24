@@ -30,7 +30,6 @@ export type RevealResponse = {
 };
 
 export type VoteSyncResponse = {
-  source_url: string;
   fetched_rows: number;
   inserted_rows: number;
   total_rows: number;
