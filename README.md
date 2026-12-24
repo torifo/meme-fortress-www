@@ -12,7 +12,8 @@
 昭和〜令和のミーム 301 件 + 約 1,200 件の投票履歴をベースに、スワイプ・スナッチ・コレクション・ランキングを提供する。
 
 - デモ: https://torifo.github.io/meme-fortress-www/ （ミームを選り分ける画面）
-- 本番と API: いまは止めている
+- 本番: https://meme-fortress-www.riumu.net
+- API: https://api.meme-fortress.riumu.net （動作確認は [`/api/health`](https://api.meme-fortress.riumu.net/api/health)）
 
 ## 構成
 
@@ -31,7 +32,7 @@ meme-fortress/
 
 | 層 | 採用 | 役割 |
 |---|---|---|
-| フロント | **React 18 / TypeScript / Vite** | スワイプUI、コレクション、ランキング画面 |
+| フロント | **React 19 / TypeScript / Vite** | スワイプUI、コレクション、ランキング画面 |
 | バックエンド | **Rust 2024 / axum 0.8 / sqlx 0.8** | REST API、Sheets vote 自動同期 |
 | DB | **SQLite**（フェーズ1） | `data/meme-fortress.sqlite`、名前付き volume で永続化 |
 | デスクトップ | **Tauri 2** | 同じフロントをラップしたネイティブシェル |
