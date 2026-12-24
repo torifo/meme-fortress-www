@@ -46,23 +46,23 @@ sudo systemctl status meme-fortress --no-pager
 
 systemd が `docker compose pull && docker compose up -d` を実行する。
 コンテナは `global-proxy-network` に参加し、nginx-proxy が
-`meme-fortress-www.riumu.net` 宛トラフィックをコンテナの 8787 に振る。
+`meme-fortress-www.riumu.net` を画面（`meme-fortress-frontend` の 80）、`api.meme-fortress.riumu.net` を API（`meme-fortress-backend` の 8787）に振る。
 acme-companion が初回起動時に Let's Encrypt 証明書を取得する。
 
 ログ:
 ```bash
-docker logs -f meme-fortress
+docker logs -f meme-fortress-backend
 sudo journalctl -u meme-fortress -f
 ```
 
 ヘルスチェック（コンテナ内ポートに直接）:
 ```bash
-docker exec meme-fortress wget -qO- http://127.0.0.1:8787/api/health
+docker exec meme-fortress-backend wget -qO- http://127.0.0.1:8787/api/health
 ```
 
 外部から（証明書発行後）:
 ```bash
-curl -sf https://meme-fortress-www.riumu.net/api/health
+curl -sf https://api.meme-fortress.riumu.net/api/health
 ```
 
 ## 3. 更新（再デプロイ）

@@ -38,6 +38,8 @@ const SHEET_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 /// 接続元ごとの、1 分あたりの呼び出しの上限。ふつうに遊ぶと 1 分に 20 回ほど
 const CALLS_PER_MINUTE: u32 = 120;
+/// つかんだ記録と削った記録は、それぞれ新しいほうからこの数だけ残す
+const RECORDS_KEPT: i64 = 100_000;
 
 #[derive(Clone)]
 struct AppState {
@@ -301,17 +303,22 @@ async fn open_database() -> Result<SqlitePool> {
     let data_dir = workspace_path("data");
     tokio::fs::create_dir_all(&data_dir).await?;
     let db_path = data_dir.join("meme-fortress.sqlite");
-    let options = SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true)
-        // 記録は誰でも足せる。ディスクを使い切る前に、256MB（4KB × 65536）で書き込みだけを止める
-        .pragma("max_page_count", "65536");
 
     SqlitePoolOptions::new()
         .max_connections(5)
-        .connect_with(options)
+        .connect_with(db_options().filename(&db_path))
         .await
         .with_context(|| format!("failed to open {}", db_path.display()))
+}
+
+fn db_options() -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .create_if_missing(true)
+        // つかんだ記録を消すたびに、それを指す削った記録を全部から探さないように。
+        // 指す先があることは、記録を入れる前に確かめている
+        .foreign_keys(false)
+        // 古い記録を消しても増え続けたときの、最後の止め。ディスクを使い切る前に、256MB（4KB × 65536）で書き込みだけを止める
+        .pragma("max_page_count", "65536")
 }
 
 async fn migrate(db: &SqlitePool) -> Result<()> {
@@ -392,6 +399,7 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
     .execute(db)
     .await?;
 
+    drop_old_records(db).await?;
     Ok(())
 }
 
@@ -585,10 +593,23 @@ async fn list_memes(
     Ok(Json(rows.into_iter().map(row_to_meme).collect()))
 }
 
+/// 記録は誰でも足せるので、DB を埋めないよう古いものから消す。rowid は足した順に増える。
+/// 票（vote_logs）は数えるのに要るので消さない
+async fn drop_old_records(db: &SqlitePool) -> sqlx::Result<()> {
+    for sql in [
+        "DELETE FROM reveals WHERE rowid <= (SELECT MAX(rowid) FROM reveals) - ?",
+        "DELETE FROM snatches WHERE rowid <= (SELECT MAX(rowid) FROM snatches) - ?",
+    ] {
+        sqlx::query(sql).bind(RECORDS_KEPT).execute(db).await?;
+    }
+    Ok(())
+}
+
 async fn create_snatch(
     State(state): State<AppState>,
     Json(payload): Json<SnatchRequest>,
 ) -> Result<Json<SnatchResponse>, AppError> {
+    drop_old_records(&state.db).await?;
     let meme = find_meme(&state.db, &payload.meme_id).await?;
     let source_area = meme.platform.first().map_or("架空SNS", String::as_str);
     let snatch_id = Uuid::new_v4().to_string();
@@ -621,6 +642,7 @@ async fn create_reveal(
     State(state): State<AppState>,
     Json(payload): Json<RevealRequest>,
 ) -> Result<Json<RevealResponse>, AppError> {
+    drop_old_records(&state.db).await?;
     let row = sqlx::query("SELECT meme_id FROM snatches WHERE id = ?")
         .bind(&payload.snatch_id)
         .fetch_optional(&state.db)
@@ -871,7 +893,7 @@ mod tests {
     async fn start(sheet_url: &str) -> (String, SqlitePool) {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect("sqlite::memory:")
+            .connect_with(db_options().filename(":memory:"))
             .await
             .unwrap();
         migrate(&db).await.unwrap();
@@ -893,7 +915,7 @@ mod tests {
     }
 
     fn snatch(source_area: &str) -> String {
-        serde_json::json!({ "meme_id": "miyoco", "source_area": source_area, "timing_score": 0.9 })
+        serde_json::json!({ "meme_id": "nulpo_ga", "source_area": source_area, "timing_score": 0.9 })
             .to_string()
     }
 
@@ -911,7 +933,7 @@ mod tests {
             .fetch_one(&db)
             .await
             .unwrap();
-        assert_eq!(saved, find_meme(&db, "miyoco").await.unwrap().platform[0]);
+        assert_eq!(saved, find_meme(&db, "nulpo_ga").await.unwrap().platform[0]);
 
         let (status, _) = post(
             format!("{api}/snatches"),
@@ -920,6 +942,65 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// DB が上限まで埋まっていても、古い記録がどいて新しい記録が入り、票はそのまま残る
+    #[tokio::test]
+    async fn old_records_make_room_but_votes_stay() {
+        let (api, db) = start("").await;
+        let count = |sql: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        for sql in [
+            "INSERT INTO snatches SELECT 's' || i, 'nulpo_ga', '2ch', 0.9, 'MF-' || i, '2026-05-01T00:00:00+00:00', NULL FROM n",
+            "INSERT INTO reveals SELECT 'r' || i, 's' || i, 'nulpo_ga', 0.9, '2026-05-01T00:00:00+00:00' FROM n",
+            "INSERT INTO vote_logs SELECT 'v' || i, i, 'nulpo_ga', 'collect', 'name', 'era', '', '' FROM n WHERE i <= 500",
+        ] {
+            let rows =
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)";
+            sqlx::query(&format!("{rows} {sql}"))
+                .bind(RECORDS_KEPT + 5_000)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let full = count("PRAGMA page_count").await;
+        sqlx::query(&format!("PRAGMA max_page_count = {full}"))
+            .execute(&db)
+            .await
+            .unwrap();
+
+        for _ in 0..50 {
+            let (status, body) = post(format!("{api}/snatches"), "192.0.2.1", snatch("")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let made: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let reveal =
+                serde_json::json!({ "snatch_id": made["snatch_id"], "revealed_ratio": 1.0 });
+            let (status, body) =
+                post(format!("{api}/reveals"), "192.0.2.1", reveal.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        assert!(count("SELECT COUNT(*) FROM snatches").await <= RECORDS_KEPT + 1);
+        assert!(count("SELECT COUNT(*) FROM reveals").await <= RECORDS_KEPT + 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM snatches WHERE id = 's1'").await,
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM vote_logs").await, 500);
+        let ranking = reqwest::get(format!("{api}/ranking"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(ranking.contains(r#""collect_count":500"#), "{ranking}");
     }
 
     #[tokio::test]
@@ -943,7 +1024,7 @@ mod tests {
         static HITS: AtomicUsize = AtomicUsize::new(0);
         let sheet = serve(Router::new().fallback(get(|| async {
             HITS.fetch_add(1, Ordering::SeqCst);
-            "2026/05/01 10:00:00,miyoco,collect,name,era\n"
+            "2026/05/01 10:00:00,nulpo_ga,collect,name,era\n"
         })))
         .await;
         let (api, _) = start(&sheet).await;

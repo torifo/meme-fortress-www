@@ -1017,8 +1017,10 @@ async function init() {
     return;
   }
 
-  // 前に入れた分を戻す。同じミームは 1 つにまとめる
-  library = [...new Map(readStore(LIBRARY_KEY, []).map(m => [m.id, m])).values()];
+  // 前に入れた分を戻す。同じミームは 1 つにまとめ、名前や説明は今の書庫のものにそろえる
+  const now = new Map(archive.map(m => [m.id, m]));
+  library = [...new Map(readStore(LIBRARY_KEY, []).map(m => [m.id, now.get(m.id) ?? m])).values()];
+  writeStore(LIBRARY_KEY, library);
   startQuiz();
 }
 
