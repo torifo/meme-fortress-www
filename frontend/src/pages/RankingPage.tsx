@@ -1,51 +1,55 @@
 import { useEffect, useState } from "react";
-import { BarChart2, TrendingUp } from "lucide-react";
-import { fetchRanking } from "../api";
+import { BarChart2 } from "lucide-react";
+import { fetchRanking, logFailure } from "../api";
+import { LoadFailed } from "../components/LoadFailed";
 import type { RankingMeme } from "../types";
 
 type SortKey = "collect_count" | "collect_ratio" | "total_votes";
 
 export function RankingPage() {
-  const [items, setItems] = useState<RankingMeme[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [items, setItems] = useState<RankingMeme[] | null>(null);
+  const [failed, setFailed] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("collect_count");
 
-  useEffect(() => {
+  const load = () => {
+    setFailed(false);
     fetchRanking()
       .then(setItems)
-      .catch((err) => setError(err.message))
-      .finally(() => setLoading(false));
-  }, []);
+      .catch((err) => {
+        logFailure(err);
+        setFailed(true);
+      });
+  };
+  useEffect(load, []);
+
+  if (failed) return <LoadFailed onRetry={load} />;
+  if (!items) return <p className="panel state-panel" role="status">ランキング集計中…</p>;
 
   const sorted = [...items].sort((a, b) => b[sortKey] - a[sortKey]);
 
-  if (loading) return <div className="panel loading-panel">ランキング集計中...</div>;
-  if (error) return <div className="panel error-panel">{error}</div>;
-
   return (
-    <div className="ranking-page">
-      <section className="panel ranking-header">
-        <div>
-          <span className="section-title">
-            <BarChart2 size={18} /> 人気ミームランキング
-          </span>
-          <p>
-            <strong>{items.length}</strong> 件集計済み
-          </p>
-        </div>
-        <div className="sort-buttons">
+    <div className="list-page">
+      <section className="panel list-header">
+        <h2 className="section-title">
+          <BarChart2 size={20} /> 人気ミームランキング
+        </h2>
+        <p>
+          <span className="phrase">「集めた」票の多い <strong>{items.length}</strong> 件。</span>
+          <span className="phrase">集めた率は、全部の票のうち「集めた」票の割合です。</span>
+        </p>
+        <div className="sort-buttons" role="group" aria-label="並び替え">
           <span>並び替え：</span>
           {(
             [
-              ["collect_count", "collect数"],
-              ["collect_ratio", "collect率"],
+              ["collect_count", "集めた数"],
+              ["collect_ratio", "集めた率"],
               ["total_votes", "投票数"],
             ] as [SortKey, string][]
           ).map(([key, label]) => (
             <button
               key={key}
-              className={sortKey === key ? "sort-btn active" : "sort-btn"}
+              className="sort-btn"
+              aria-pressed={sortKey === key}
               onClick={() => setSortKey(key)}
             >
               {label}
@@ -54,38 +58,33 @@ export function RankingPage() {
         </div>
       </section>
 
-      <div className="ranking-list">
+      {items.length === 0 && (
+        <p className="panel state-panel">
+          まだ票がありません。「スナッチ」の画面で「新しい票を取り込む」を押すと、ここに並びます。
+        </p>
+      )}
+
+      <ol className="ranking-list">
         {sorted.map((meme, index) => (
-          <div key={meme.id} className="ranking-row">
-            <div className="ranking-position">
-              {index < 3 ? (
-                <span className={`medal medal-${index + 1}`}>
-                  {index === 0 ? "🥇" : index === 1 ? "🥈" : "🥉"}
-                </span>
-              ) : (
-                <span className="rank-num">{index + 1}</span>
-              )}
-            </div>
+          <li key={meme.id} className="ranking-row">
+            <span className={index < 3 ? `rank-num medal medal-${index + 1}` : "rank-num"}>{index + 1}</span>
             <div className="ranking-info">
               <h3>{meme.name}</h3>
               <span className="meme-era">{meme.era || "時代不明"}</span>
             </div>
             <div className="ranking-stats">
-              <span className="stat collect">
-                <TrendingUp size={13} />
-                {meme.collect_count}
-              </span>
-              <span className="stat ratio">
-                {Math.round(meme.collect_ratio * 100)}%
-              </span>
+              <span className="stat collect">集めた {meme.collect_count}</span>
               <div className="ratio-bar">
                 <i style={{ width: `${meme.collect_ratio * 100}%` }} />
               </div>
+              <span className="stat ratio">
+                {Math.round(meme.collect_ratio * 100)}%
+              </span>
               <span className="stat total">{meme.total_votes}票</span>
             </div>
-          </div>
+          </li>
         ))}
-      </div>
+      </ol>
     </div>
   );
 }

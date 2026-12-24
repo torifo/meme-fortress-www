@@ -15,9 +15,14 @@ async function invokeTauri<T>(command: string, args?: Record<string, unknown>): 
 
 const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "").replace(/\/$/, "");
 
+/** 失敗の中身は画面に出さず、開発者ツールにだけ残す */
+export const logFailure = (err: unknown) => console.warn("[meme-fortress]", err);
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     headers: { "Content-Type": "application/json" },
+    // 返事が来ないまま待たせず、失敗として知らせる
+    signal: AbortSignal.timeout(20_000),
     ...init,
   });
 

@@ -13,30 +13,35 @@ export function NavBar({
   collectionCount: number;
 }) {
   return (
-    <nav className="navbar">
-      <button
-        className={current === "snatch" ? "nav-btn active" : "nav-btn"}
-        onClick={() => onNavigate("snatch")}
-      >
-        <Zap size={18} />
-        スナッチ
-        {unseenCount > 0 && <span className="badge">{unseenCount}</span>}
-      </button>
-      <button
-        className={current === "collection" ? "nav-btn active" : "nav-btn"}
-        onClick={() => onNavigate("collection")}
-      >
-        <Archive size={18} />
-        コレクション
-        {collectionCount > 0 && <span className="badge">{collectionCount}</span>}
-      </button>
-      <button
-        className={current === "ranking" ? "nav-btn active" : "nav-btn"}
-        onClick={() => onNavigate("ranking")}
-      >
-        <BarChart2 size={18} />
-        ランキング
-      </button>
-    </nav>
+    <header className="navbar">
+      <nav aria-label="画面の切り替え">
+        <button
+          className="nav-btn"
+          aria-current={current === "snatch" ? "page" : undefined}
+          onClick={() => onNavigate("snatch")}
+        >
+          <Zap size={18} />
+          スナッチ
+          {unseenCount > 0 && <span className="badge">{unseenCount}</span>}
+        </button>
+        <button
+          className="nav-btn"
+          aria-current={current === "collection" ? "page" : undefined}
+          onClick={() => onNavigate("collection")}
+        >
+          <Archive size={18} />
+          コレクション
+          {collectionCount > 0 && <span className="badge">{collectionCount}</span>}
+        </button>
+        <button
+          className="nav-btn"
+          aria-current={current === "ranking" ? "page" : undefined}
+          onClick={() => onNavigate("ranking")}
+        >
+          <BarChart2 size={18} />
+          ランキング
+        </button>
+      </nav>
+    </header>
   );
 }
