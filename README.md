@@ -9,7 +9,7 @@
 🚧 **開発中（Under Development）** 🚧
 
 ネットミームを「要塞」テーマで派手に演出するエンタメ寄りミーム図書館アプリ。
-昭和〜令和のミーム 301 件 + 約 1,200 件の投票履歴をベースに、スワイプ・スナッチ・コレクション・ランキングを提供する。
+昭和〜令和のミーム 301 件 + 約 1,800 件の投票履歴をベースに、スワイプ・スナッチ・コレクション・ランキングを提供する。
 
 - デモ: https://torifo.github.io/meme-fortress-www/ （ミームを選り分ける画面）
 - 本番: https://meme-fortress-www.riumu.net
@@ -95,8 +95,8 @@ VPS では `sudo systemctl restart meme-fortress` で `docker compose pull && up
 ## データ
 
 - `docs/memes_seed.json`: meme マスタ 301 件（ニコ動・アニメ・X・TikTok・映画・漫画・配信者等の幅広い時代）
-- vote_logs: 約 1,200 件の collect/skip 履歴を Google Sheets から取り込み済
-- 時代区分: フラッシュ倉庫時代 / ニコニコ動画時代前期・後期 / Twitter時代以前・爆発時代 / TikTok時代・以降
+- vote_logs: 約 1,800 件（2026-12 時点）の collect/skip 履歴を Google Sheets から取り込み済
+- 時代区分: 11 区分（フラッシュ倉庫時代 / 静止画大喜利ミーム時代 / ニコニコ動画時代前期・後期 / Twitter時代以前・爆発時代・ネットミーム戦国時代 / 平成終期〜令和の幕開け / 時事ニュースネットミームバブル / TikTok時代・以降）
 
 ## ロードマップ
 
